@@ -1,0 +1,547 @@
+/**
+ * spec-gen view command
+ *
+ * Starts a local React (Vite) server to visualize analysis graphs,
+ * then opens the user's browser.
+ */
+import { Command } from 'commander';
+import { readFile } from 'node:fs/promises';
+import { fileExists } from '../../utils/command-helpers.js';
+import { join, resolve, sep } from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { logger } from '../../utils/logger.js';
+import { MAX_QUERY_LENGTH, MAX_CHAT_BODY_BYTES, DEFAULT_VIEWER_PORT, DEFAULT_VIEWER_HOST, SPEC_GEN_ANALYSIS_REL_PATH, OPENSPEC_DIR, OPENSPEC_SPECS_SUBDIR, ARTIFACT_DEPENDENCY_GRAPH, ARTIFACT_LLM_CONTEXT, ARTIFACT_REFACTOR_PRIORITIES, ARTIFACT_MAPPING, } from '../../constants.js';
+import { VectorIndex } from '../../core/analyzer/vector-index.js';
+import { EmbeddingService } from '../../core/analyzer/embedding-service.js';
+import { getSkeletonContent, detectLanguage } from '../../core/analyzer/code-shaper.js';
+import { runChatAgent, resolveProviderConfig } from '../../core/services/chat-agent.js';
+/** Strip internal filesystem paths and API keys from error messages before sending to clients. */
+export function sanitizeErrorMessage(msg) {
+    return msg
+        .replace(/\/Users\/[^\s:]+/g, '[path]')
+        .replace(/\/home\/[^\s:]+/g, '[path]')
+        .replace(/[A-Z]:\\[^\s:]+/g, '[path]')
+        .replace(/[?&]key=[A-Za-z0-9\-_]{10,}/g, '?key=[REDACTED]')
+        .replace(/sk-ant-[A-Za-z0-9\-_]{10,}/g, '[REDACTED]')
+        .replace(/sk-[A-Za-z0-9\-_]{20,}/g, '[REDACTED]')
+        .replace(/Bearer\s+\S{10,}/g, 'Bearer [REDACTED]')
+        .replace(/x-api-key:\s*\S{10,}/gi, 'x-api-key: [REDACTED]');
+}
+/** Ensure a resolved path stays within the project root. Returns null if invalid. */
+export function safePath(rootPath, userPath) {
+    const root = resolve(rootPath);
+    const abs = resolve(rootPath, userPath);
+    if (abs !== root && !abs.startsWith(root + sep)) {
+        return null;
+    }
+    return abs;
+}
+function openBrowser(url) {
+    const platform = process.platform;
+    const cmd = platform === 'darwin' ? 'open' : platform === 'win32' ? 'cmd' : 'xdg-open';
+    const args = platform === 'win32' ? ['/c', 'start', '', url] : [url];
+    const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
+    child.unref();
+}
+export const viewCommand = new Command('view')
+    .description('Start an interactive graph viewer (React) for .spec-gen/analysis')
+    .option('--analysis <path>', 'Path to analysis directory', `${SPEC_GEN_ANALYSIS_REL_PATH}/`)
+    .option('--spec <path>', 'Path to spec files directory', `./${OPENSPEC_DIR}/${OPENSPEC_SPECS_SUBDIR}/`)
+    .option('--port <n>', 'Port to run the viewer on', String(DEFAULT_VIEWER_PORT))
+    .option('--host <host>', 'Host to bind (use 0.0.0.0 for LAN)', DEFAULT_VIEWER_HOST)
+    .option('--no-open', 'Do not open the browser automatically', false)
+    .action(async (options) => {
+    const rootPath = process.cwd();
+    const analysisDir = resolve(rootPath, options.analysis);
+    const graphPath = join(analysisDir, ARTIFACT_DEPENDENCY_GRAPH);
+    const llmContextPath = join(analysisDir, ARTIFACT_LLM_CONTEXT);
+    const refactorPath = join(analysisDir, ARTIFACT_REFACTOR_PRIORITIES);
+    const mappingPath = join(analysisDir, ARTIFACT_MAPPING);
+    const specDir = resolve(rootPath, options.spec);
+    if (!(await fileExists(graphPath))) {
+        logger.error(`Missing graph file: ${graphPath}`);
+        logger.info('Tip', 'Run "spec-gen analyze" first (or pass --analysis)');
+        process.exitCode = 1;
+        return;
+    }
+    const here = fileURLToPath(new URL('.', import.meta.url));
+    const candidateA = resolve(join(here, '../../viewer/app')); // when running from src/cli/commands
+    const candidateB = resolve(join(here, '../../../src/viewer/app')); // when running from dist/cli/commands
+    const viewerRoot = await fileExists(join(candidateA, 'index.html')) ? candidateA : candidateB;
+    if (!(await fileExists(join(viewerRoot, 'index.html')))) {
+        logger.error(`Viewer assets not found (expected index.html). Tried: ${candidateA} and ${candidateB}`);
+        process.exitCode = 1;
+        return;
+    }
+    const parsedPort = Number.parseInt(options.port, 10);
+    if (options.port && (isNaN(parsedPort) || parsedPort < 1 || parsedPort > 65535)) {
+        logger.error('--port must be a number between 1 and 65535');
+        process.exitCode = 1;
+        return;
+    }
+    const port = isNaN(parsedPort) ? DEFAULT_VIEWER_PORT : parsedPort;
+    const host = options.host || DEFAULT_VIEWER_HOST;
+    logger.section('Starting Graph Viewer');
+    logger.info('Analysis', analysisDir);
+    logger.info('Graph', graphPath);
+    // Dynamic imports — vite and @vitejs/plugin-react are only needed for `spec-gen view`,
+    // so we load them at runtime to avoid ERR_MODULE_NOT_FOUND for other commands (#24).
+    const { createServer } = await import('vite');
+    const { default: react } = await import('@vitejs/plugin-react');
+    const server = await createServer({
+        root: viewerRoot,
+        logLevel: 'error',
+        plugins: [
+            react(),
+            {
+                name: 'spec-gen-graph-api',
+                configureServer(devServer) {
+                    devServer.middlewares.use('/api/dependency-graph', async (_req, res) => {
+                        try {
+                            const json = await readFile(graphPath, 'utf-8');
+                            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                            res.statusCode = 200;
+                            res.end(json);
+                        }
+                        catch (err) {
+                            res.statusCode = 500;
+                            res.end(JSON.stringify({ error: sanitizeErrorMessage(err.message) }));
+                        }
+                    });
+                    devServer.middlewares.use('/api/llm-context', async (_req, res) => {
+                        try {
+                            if (!(await fileExists(llmContextPath))) {
+                                res.statusCode = 404;
+                                res.end(JSON.stringify({ error: 'llm-context.json not found' }));
+                                return;
+                            }
+                            const json = await readFile(llmContextPath, 'utf-8');
+                            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                            res.statusCode = 200;
+                            res.end(json);
+                        }
+                        catch (err) {
+                            res.statusCode = 500;
+                            res.end(JSON.stringify({ error: sanitizeErrorMessage(err.message) }));
+                        }
+                    });
+                    devServer.middlewares.use('/api/class-graph', async (_req, res) => {
+                        try {
+                            if (!(await fileExists(llmContextPath))) {
+                                res.statusCode = 404;
+                                res.end(JSON.stringify({ error: 'llm-context.json not found' }));
+                                return;
+                            }
+                            const raw = JSON.parse(await readFile(llmContextPath, 'utf-8'));
+                            const cg = raw.callGraph ?? {};
+                            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                            res.statusCode = 200;
+                            res.end(JSON.stringify({
+                                classes: cg.classes ?? [],
+                                inheritanceEdges: cg.inheritanceEdges ?? [],
+                                edges: cg.edges ?? [],
+                                nodes: cg.nodes ?? [],
+                            }));
+                        }
+                        catch (err) {
+                            res.statusCode = 500;
+                            res.end(JSON.stringify({ error: sanitizeErrorMessage(err.message) }));
+                        }
+                    });
+                    devServer.middlewares.use('/api/refactor-priorities', async (_req, res) => {
+                        try {
+                            if (!(await fileExists(refactorPath))) {
+                                res.statusCode = 404;
+                                res.end(JSON.stringify({ error: 'refactor-priorities.json not found' }));
+                                return;
+                            }
+                            const json = await readFile(refactorPath, 'utf-8');
+                            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                            res.statusCode = 200;
+                            res.end(json);
+                        }
+                        catch (err) {
+                            res.statusCode = 500;
+                            res.end(JSON.stringify({ error: sanitizeErrorMessage(err.message) }));
+                        }
+                    });
+                    devServer.middlewares.use('/api/mapping', async (_req, res) => {
+                        try {
+                            if (!(await fileExists(mappingPath))) {
+                                res.statusCode = 404;
+                                res.end(JSON.stringify({ error: 'mapping.json not found' }));
+                                return;
+                            }
+                            const json = await readFile(mappingPath, 'utf-8');
+                            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                            res.statusCode = 200;
+                            res.end(json);
+                        }
+                        catch (err) {
+                            res.statusCode = 500;
+                            res.end(JSON.stringify({ error: sanitizeErrorMessage(err.message) }));
+                        }
+                    });
+                    devServer.middlewares.use('/api/spec', async (_req, res) => {
+                        try {
+                            if (!(await fileExists(specDir))) {
+                                res.statusCode = 404;
+                                res.end(JSON.stringify({ error: 'spec directory not found' }));
+                                return;
+                            }
+                            // Recursively read all spec files and concatenate them
+                            const { readdirSync, statSync } = await import('node:fs');
+                            const collectSpecFiles = (dir) => {
+                                const files = [];
+                                try {
+                                    const entries = readdirSync(dir);
+                                    for (const entry of entries) {
+                                        if (entry.startsWith('.'))
+                                            continue;
+                                        const fullPath = join(dir, entry);
+                                        const stat = statSync(fullPath);
+                                        if (stat.isDirectory()) {
+                                            files.push(...collectSpecFiles(fullPath));
+                                        }
+                                        else if (entry.endsWith('.md')) {
+                                            files.push(fullPath);
+                                        }
+                                    }
+                                }
+                                catch {
+                                    // ignore errors in subdirectories
+                                }
+                                return files;
+                            };
+                            const specFiles = collectSpecFiles(specDir).sort();
+                            let combinedSpec = '';
+                            for (const filePath of specFiles) {
+                                try {
+                                    const content = await readFile(filePath, 'utf-8');
+                                    combinedSpec += content + '\n\n';
+                                }
+                                catch {
+                                    // skip files that can't be read
+                                }
+                            }
+                            res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+                            res.statusCode = 200;
+                            res.end(combinedSpec);
+                        }
+                        catch (err) {
+                            res.statusCode = 500;
+                            res.end(JSON.stringify({ error: sanitizeErrorMessage(err.message) }));
+                        }
+                    });
+                    devServer.middlewares.use('/api/spec-requirements', async (_req, res) => {
+                        try {
+                            if (!(await fileExists(mappingPath))) {
+                                res.statusCode = 404;
+                                res.end(JSON.stringify({ error: 'mapping.json not found' }));
+                                return;
+                            }
+                            // Read mapping to get spec file references
+                            const mappingContent = await readFile(mappingPath, 'utf-8');
+                            const mapping = JSON.parse(mappingContent);
+                            // We'll build a requirements object keyed by the exact mapping.requirement value.
+                            // For each mapping entry we read the exact specFile referenced and extract the
+                            // Requirement block whose title matches the mapping.requirement (case-insensitive).
+                            const requirements = {};
+                            for (const m of mapping.mappings || []) {
+                                const reqName = m.requirement;
+                                const specFileRel = m.specFile;
+                                if (!specFileRel || !reqName)
+                                    continue;
+                                const specFileAbs = safePath(rootPath, specFileRel);
+                                if (!specFileAbs || !(await fileExists(specFileAbs)))
+                                    continue;
+                                try {
+                                    const content = await readFile(specFileAbs, 'utf-8');
+                                    // Split into Requirement sections and find the one that matches reqName exactly
+                                    // We will compare titles case-insensitively but otherwise match the title text directly.
+                                    const sections = content.split(/^#{3,4}\s+Requirement:\s*/m);
+                                    let found = false;
+                                    for (let i = 1; i < sections.length; i++) {
+                                        const lines = sections[i].split('\n');
+                                        const rawTitle = lines[0].trim();
+                                        if (rawTitle.length === 0)
+                                            continue;
+                                        // Deterministic match: case-insensitive equality
+                                        if (rawTitle.toLowerCase() === reqName.toLowerCase()) {
+                                            const body = lines.slice(1).join('\n').trim();
+                                            requirements[reqName] = {
+                                                title: rawTitle,
+                                                body,
+                                                specFile: specFileRel,
+                                                domain: m.domain,
+                                                service: m.service,
+                                            };
+                                            found = true;
+                                            break;
+                                        }
+                                    }
+                                    // If not found by exact-title match, do not attempt fuzzy heuristics.
+                                    // Instead, add an empty placeholder so the client knows we attempted to load it.
+                                    if (!found) {
+                                        requirements[reqName] = {
+                                            title: reqName,
+                                            body: '',
+                                            specFile: specFileRel,
+                                            domain: m.domain,
+                                            service: m.service,
+                                        };
+                                    }
+                                }
+                                catch {
+                                    // If file cannot be read, store a missing placeholder
+                                    requirements[m.requirement] = {
+                                        title: m.requirement,
+                                        body: '',
+                                        specFile: specFileRel,
+                                        domain: m.domain,
+                                        service: m.service,
+                                    };
+                                }
+                            }
+                            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                            res.statusCode = 200;
+                            res.end(JSON.stringify(requirements));
+                        }
+                        catch (err) {
+                            res.statusCode = 500;
+                            res.end(JSON.stringify({ error: sanitizeErrorMessage(err.message) }));
+                        }
+                    });
+                    devServer.middlewares.use('/api/skeleton', async (req, res) => {
+                        try {
+                            const url = new URL(req.url ?? '', 'http://localhost');
+                            const file = url.searchParams.get('file')?.trim() ?? '';
+                            if (!file) {
+                                res.statusCode = 400;
+                                res.end(JSON.stringify({ error: 'Missing ?file=' }));
+                                return;
+                            }
+                            const absFile = safePath(rootPath, file);
+                            if (!absFile) {
+                                res.statusCode = 403;
+                                res.end(JSON.stringify({ error: 'Access denied: path outside project' }));
+                                return;
+                            }
+                            const source = await readFile(absFile, 'utf-8');
+                            const language = detectLanguage(file);
+                            const skeleton = getSkeletonContent(source, language);
+                            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                            res.statusCode = 200;
+                            res.end(JSON.stringify({
+                                filePath: file,
+                                language,
+                                originalLines: source.split('\n').length,
+                                skeletonLines: skeleton.split('\n').length,
+                                reductionPct: Math.round((1 - skeleton.length / source.length) * 100),
+                                skeleton,
+                            }));
+                        }
+                        catch (err) {
+                            res.statusCode = 404;
+                            res.end(JSON.stringify({ error: sanitizeErrorMessage(err.message) }));
+                        }
+                    });
+                    devServer.middlewares.use('/api/chat', async (req, res, next) => {
+                        // Only handle the exact /api/chat path -- let sub-paths (e.g. /models) fall through
+                        if (req.url && req.url !== '/' && req.url !== '') {
+                            next();
+                            return;
+                        }
+                        if (req.method !== 'POST') {
+                            res.statusCode = 405;
+                            res.end(JSON.stringify({ error: 'Method not allowed' }));
+                            return;
+                        }
+                        try {
+                            // Collect body chunks with size limit
+                            const chunks = [];
+                            let totalBytes = 0;
+                            await new Promise((resolve, reject) => {
+                                req.on('data', (chunk) => {
+                                    totalBytes += chunk.length;
+                                    if (totalBytes > MAX_CHAT_BODY_BYTES) {
+                                        req.destroy();
+                                        reject(new Error('Request body too large'));
+                                        return;
+                                    }
+                                    chunks.push(chunk);
+                                });
+                                req.on('end', resolve);
+                                req.on('error', reject);
+                            });
+                            const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+                            if (!body.message || typeof body.message !== 'string') {
+                                res.statusCode = 400;
+                                res.end(JSON.stringify({ error: 'Missing "message" field' }));
+                                return;
+                            }
+                            const history = Array.isArray(body.history) ? body.history.slice(-50) : [];
+                            const modelOverride = typeof body.model === 'string' ? body.model : undefined;
+                            // Build pathToNodeId from the dependency graph on-demand.
+                            // Raw dependency-graph.json nodes have the shape { id, file: { path } }.
+                            // Tool results return paths relative to rootPath or absolute -- normalise both.
+                            const normalise = (p) => p.startsWith(rootPath) ? p.slice(rootPath.length).replace(/^\/+/, '') : p.replace(/^\/+/, '');
+                            const pathToNodeId = new Map();
+                            try {
+                                const graphRaw = await readFile(graphPath, 'utf-8');
+                                const graph = JSON.parse(graphRaw);
+                                for (const n of graph.nodes ?? []) {
+                                    if (!n.id || !n.file?.path)
+                                        continue;
+                                    pathToNodeId.set(normalise(n.file.path), n.id);
+                                }
+                            }
+                            catch { /* graph not available */ }
+                            // Use SSE so the client sees tool_start/tool_end events in real time.
+                            res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+                            res.setHeader('Cache-Control', 'no-cache');
+                            res.setHeader('Connection', 'keep-alive');
+                            res.statusCode = 200;
+                            // Abort the agent loop when the client disconnects
+                            const abortController = new AbortController();
+                            req.on('close', () => abortController.abort());
+                            const sendEvent = (data) => {
+                                if (abortController.signal.aborted)
+                                    return;
+                                res.write(`data: ${JSON.stringify(data)}\n\n`);
+                                // Flush immediately so SSE events reach the client without buffering
+                                res.flush?.();
+                            };
+                            const { reply, filePaths } = await runChatAgent({
+                                directory: rootPath,
+                                messages: [...history, { role: 'user', content: body.message }],
+                                modelOverride,
+                                signal: abortController.signal,
+                                onToolStart: (name) => sendEvent({ type: 'tool_start', name }),
+                                onToolEnd: (name) => sendEvent({ type: 'tool_end', name }),
+                            });
+                            if (abortController.signal.aborted)
+                                return;
+                            const highlightIds = [];
+                            const highlightPaths = [];
+                            for (const p of filePaths) {
+                                const id = pathToNodeId.get(normalise(p));
+                                if (id) {
+                                    highlightIds.push(id);
+                                    highlightPaths.push(p);
+                                }
+                            }
+                            sendEvent({ type: 'reply', reply, highlightIds, filePaths: highlightPaths });
+                            res.end();
+                        }
+                        catch (err) {
+                            // If headers already sent (SSE started), send error event; otherwise plain JSON.
+                            if (res.headersSent) {
+                                res.write(`data: ${JSON.stringify({ type: 'error', error: sanitizeErrorMessage(err.message) })}\n\n`);
+                                res.end();
+                            }
+                            else {
+                                res.statusCode = 500;
+                                res.end(JSON.stringify({ error: sanitizeErrorMessage(err.message) }));
+                            }
+                        }
+                    });
+                    devServer.middlewares.use('/api/chat/models', async (req, res) => {
+                        try {
+                            const cfg = await resolveProviderConfig(rootPath);
+                            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                            const modelTimeout = AbortSignal.timeout(10_000);
+                            let models = [];
+                            if (cfg.kind === 'gemini') {
+                                const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${cfg.apiKey}`, { signal: modelTimeout });
+                                if (r.ok) {
+                                    const data = await r.json();
+                                    models = (data.models ?? [])
+                                        .filter(m => m.supportedGenerationMethods?.includes('generateContent'))
+                                        .map(m => m.name.replace('models/', ''));
+                                }
+                            }
+                            else if (cfg.kind === 'anthropic') {
+                                const r = await fetch(`${cfg.baseUrl}/models`, {
+                                    headers: { 'x-api-key': cfg.apiKey, 'anthropic-version': '2023-06-01' },
+                                    signal: modelTimeout,
+                                });
+                                if (r.ok) {
+                                    const data = await r.json();
+                                    models = (data.data ?? []).map(m => m.id);
+                                }
+                            }
+                            else {
+                                const headers = { 'Content-Type': 'application/json' };
+                                if (cfg.apiKey)
+                                    headers['Authorization'] = `Bearer ${cfg.apiKey}`;
+                                const r = await fetch(`${cfg.baseUrl}/models`, { headers, signal: modelTimeout });
+                                if (r.ok) {
+                                    const data = await r.json();
+                                    models = (data.data ?? []).map(m => m.id).sort();
+                                }
+                            }
+                            res.statusCode = 200;
+                            res.end(JSON.stringify({ provider: cfg.kind, currentModel: cfg.model, models }));
+                        }
+                        catch (err) {
+                            logger.error(`[chat/models] error: ${err.message}`);
+                            res.statusCode = 500;
+                            res.end(JSON.stringify({ error: sanitizeErrorMessage(err.message) }));
+                        }
+                    });
+                    devServer.middlewares.use('/api/search', async (req, res) => {
+                        try {
+                            const url = new URL(req.url ?? '', 'http://localhost');
+                            const q = url.searchParams.get('q')?.trim() ?? '';
+                            if (!q) {
+                                res.statusCode = 400;
+                                res.end(JSON.stringify({ error: 'Missing query parameter ?q=' }));
+                                return;
+                            }
+                            if (q.length > MAX_QUERY_LENGTH) {
+                                res.statusCode = 400;
+                                res.end(JSON.stringify({ error: `Query too long (max ${MAX_QUERY_LENGTH} chars)` }));
+                                return;
+                            }
+                            if (!VectorIndex.exists(analysisDir)) {
+                                res.statusCode = 404;
+                                res.end(JSON.stringify({ error: 'No vector index found. Run spec-gen analyze --embed first.' }));
+                                return;
+                            }
+                            const embedSvc = EmbeddingService.fromEnv();
+                            const results = await VectorIndex.search(analysisDir, q, embedSvc, { limit: 5 });
+                            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                            res.statusCode = 200;
+                            res.end(JSON.stringify(results.map(r => ({
+                                id: r.record.id,
+                                name: r.record.name,
+                                filePath: r.record.filePath,
+                                language: r.record.language,
+                                score: r.score,
+                            }))));
+                        }
+                        catch (err) {
+                            res.statusCode = 500;
+                            res.end(JSON.stringify({ error: sanitizeErrorMessage(err.message) }));
+                        }
+                    });
+                },
+            },
+        ],
+        server: {
+            port,
+            host,
+            strictPort: true,
+        },
+    });
+    await server.listen();
+    const url = `http://${host}:${port}/`;
+    logger.success(`Viewer running at ${url}`);
+    if (options.open) {
+        openBrowser(url);
+    }
+    // Vite keeps the event loop alive; nothing else to do here.
+});
+//# sourceMappingURL=view.js.map

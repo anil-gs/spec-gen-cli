@@ -1,0 +1,83 @@
+/**
+ * spec-gen init — programmatic API
+ *
+ * Detects project type and creates spec-gen configuration.
+ * No side effects (no process.exit, no console.log).
+ */
+import { resolve, relative } from 'node:path';
+import { SPEC_GEN_DIR, SPEC_GEN_CONFIG_REL_PATH, DEFAULT_OPENSPEC_PATH } from '../constants.js';
+import { detectProjectType, getProjectTypeName, } from '../core/services/project-detector.js';
+import { getDefaultConfig, writeSpecGenConfig, specGenConfigExists, openspecDirExists, createOpenSpecStructure, } from '../core/services/config-manager.js';
+import { gitignoreExists, isInGitignore, addToGitignore, } from '../core/services/gitignore-manager.js';
+function progress(onProgress, step, status, detail) {
+    onProgress?.({ phase: 'init', step, status, detail });
+}
+/**
+ * Initialize spec-gen in a project directory.
+ *
+ * Creates `.spec-gen/config.json`, the `openspec/` directory structure,
+ * and updates `.gitignore`.
+ *
+ * @throws Error if openspec path is outside project root
+ * @throws Error if config exists and force is false
+ */
+export async function specGenInit(options = {}) {
+    const rootPath = options.rootPath ?? process.cwd();
+    const openspecRelPath = options.openspecPath ?? DEFAULT_OPENSPEC_PATH;
+    const openspecFullPath = resolve(rootPath, openspecRelPath);
+    const force = options.force ?? false;
+    const { onProgress } = options;
+    // Validate path traversal
+    const relPath = relative(rootPath, openspecFullPath);
+    if (relPath.startsWith('..')) {
+        throw new Error('OpenSpec path must be within the project directory.');
+    }
+    // Detect project type
+    progress(onProgress, 'Detecting project type', 'start');
+    const detection = await detectProjectType(rootPath);
+    const projectType = getProjectTypeName(detection.projectType);
+    progress(onProgress, 'Detecting project type', 'complete', projectType);
+    // Check existing config
+    const configExists = await specGenConfigExists(rootPath);
+    if (configExists && !force) {
+        progress(onProgress, 'Configuration exists', 'skip');
+        return {
+            configPath: SPEC_GEN_CONFIG_REL_PATH,
+            openspecPath: openspecRelPath,
+            projectType,
+            created: false,
+        };
+    }
+    // Create config
+    progress(onProgress, 'Creating configuration', 'start');
+    const config = getDefaultConfig(detection.projectType, openspecRelPath);
+    await writeSpecGenConfig(rootPath, config);
+    progress(onProgress, 'Creating configuration', 'complete');
+    // Create openspec directory
+    const hasOpenspec = await openspecDirExists(openspecFullPath);
+    if (!hasOpenspec) {
+        progress(onProgress, 'Creating openspec directory', 'start');
+        await createOpenSpecStructure(openspecFullPath);
+        progress(onProgress, 'Creating openspec directory', 'complete');
+    }
+    else {
+        progress(onProgress, 'OpenSpec directory exists', 'skip');
+    }
+    // Update .gitignore
+    const hasGitignore = await gitignoreExists(rootPath);
+    if (hasGitignore) {
+        const alreadyIgnored = await isInGitignore(rootPath, `${SPEC_GEN_DIR}/`);
+        if (!alreadyIgnored) {
+            progress(onProgress, 'Updating .gitignore', 'start');
+            await addToGitignore(rootPath, `${SPEC_GEN_DIR}/`, 'spec-gen analysis artifacts');
+            progress(onProgress, 'Updating .gitignore', 'complete');
+        }
+    }
+    return {
+        configPath: SPEC_GEN_CONFIG_REL_PATH,
+        openspecPath: openspecRelPath,
+        projectType,
+        created: true,
+    };
+}
+//# sourceMappingURL=init.js.map

@@ -1,0 +1,369 @@
+/**
+ * ChatAgent -- agentic tool-use loop for the diagram chatbot.
+ *
+ * Supports three provider formats:
+ *   - Anthropic Claude   (tool_use / tool_result via /v1/messages)
+ *   - OpenAI-compatible  (function calling via /chat/completions)
+ *   - Google Gemini      (function calling via generateContent)
+ *
+ * Provider resolution (same priority as generate.ts):
+ *   1. GEMINI_API_KEY                -> Gemini
+ *   2. ANTHROPIC_API_KEY             -> Anthropic Claude
+ *   3. OPENAI_COMPAT_BASE_URL        -> any OpenAI-compatible endpoint
+ *   4. specGenConfig.generation      -> reads provider + openaiCompatBaseUrl from config
+ *   5. OPENAI_API_KEY                -> OpenAI directly
+ *
+ * Model: OPENAI_COMPAT_MODEL env var -> specGenConfig.generation.model -> provider default.
+ *
+ * Max iterations: 8 (prevents runaway loops).
+ */
+import { CHAT_TOOLS, toChatToolDefinitions } from './chat-tools.js';
+import { readSpecGenConfig } from './config-manager.js';
+import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_GEMINI_MODEL, DEFAULT_CHAT_OPENAI_MODEL, CHAT_AGENT_MAX_TOKENS, API_ERROR_PREVIEW_LENGTH, } from '../../constants.js';
+/**
+ * Resolve the active LLM provider by checking environment keys in priority order:
+ * Gemini API key → Anthropic API key → OpenAI-compatible base URL → config file → OpenAI key.
+ * Returns a ProviderConfig with kind, baseUrl, apiKey, and model fields.
+ */
+export async function resolveProviderConfig(directory) {
+    const geminiKey = process.env.GEMINI_API_KEY ?? '';
+    const anthropicKey = process.env.ANTHROPIC_API_KEY ?? '';
+    const compatBase = process.env.OPENAI_COMPAT_BASE_URL ?? '';
+    const compatKey = process.env.OPENAI_COMPAT_API_KEY ?? '';
+    const openaiKey = process.env.OPENAI_API_KEY ?? '';
+    const envModel = process.env.OPENAI_COMPAT_MODEL ?? '';
+    // Load project config once
+    let cfgProvider;
+    let cfgBase;
+    let cfgModel;
+    try {
+        const cfg = await readSpecGenConfig(directory);
+        cfgProvider = cfg?.generation?.provider;
+        cfgBase = cfg?.generation?.openaiCompatBaseUrl;
+        cfgModel = cfg?.generation?.model;
+    }
+    catch { /* ignore */ }
+    // Priority: explicit config provider > env key signals > fallback openai-compat
+    // Explicit config always wins so users can override a globally-set env key.
+    if (cfgProvider === 'gemini' || (!cfgProvider && geminiKey)) {
+        return {
+            kind: 'gemini',
+            baseUrl: 'https://generativelanguage.googleapis.com/v1beta/models',
+            apiKey: geminiKey,
+            model: envModel || cfgModel || DEFAULT_GEMINI_MODEL,
+        };
+    }
+    if (cfgProvider === 'anthropic' || (!cfgProvider && anthropicKey)) {
+        return {
+            kind: 'anthropic',
+            baseUrl: 'https://api.anthropic.com/v1',
+            apiKey: anthropicKey,
+            model: envModel || cfgModel || DEFAULT_ANTHROPIC_MODEL,
+        };
+    }
+    const base = compatBase || cfgBase || 'https://api.openai.com/v1';
+    const key = compatKey || openaiKey;
+    return {
+        kind: 'openai-compat',
+        baseUrl: base.replace(/\/$/, ''),
+        apiKey: key,
+        model: envModel || cfgModel || DEFAULT_CHAT_OPENAI_MODEL,
+    };
+}
+const MAX_ITERATIONS = 8;
+/** Cap tool result size to avoid exceeding provider context limits (400 errors). */
+const MAX_TOOL_RESULT_CHARS = 12_000;
+/** Max retries for transient provider errors (429 / 5xx). */
+const MAX_RETRIES = 3;
+/** Base delay in ms for exponential backoff. */
+const RETRY_BASE_MS = 1_000;
+/** Returns true for errors worth retrying (rate-limit or server-side). */
+function isRetryable(status) {
+    return status === 429 || status >= 500;
+}
+async function fetchWithRetry(url, init, signal) {
+    let lastError = new Error('fetch failed');
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+        if (signal?.aborted)
+            throw new Error('Aborted');
+        if (attempt > 0) {
+            const delay = RETRY_BASE_MS * 2 ** (attempt - 1);
+            await new Promise(r => setTimeout(r, delay));
+            if (signal?.aborted)
+                throw new Error('Aborted');
+        }
+        const response = await fetch(url, { ...init, signal });
+        if (response.ok || !isRetryable(response.status))
+            return response;
+        const errText = await response.text().catch(() => '');
+        lastError = new Error(`${response.status}: ${errText.slice(0, 200)}`);
+    }
+    throw lastError;
+}
+function buildSystemPrompt(directory) {
+    return `You are a code analysis assistant embedded in a dependency diagram viewer.
+The project directory is: ${directory}
+You have access to tools that query the codebase's static analysis data.
+When calling tools, always pass directory="${directory}" -- never ask the user for it.
+
+## Core rule — never ask for file paths
+If the user mentions a filename (e.g. "chat-agent.ts", "CallGraphBuilder") without a full path,
+use search_code with the filename or class name as the query to locate it yourself.
+NEVER ask the user to provide or confirm a path. Always resolve it autonomously with tools.
+
+## Reasoning strategy
+
+**For questions about a specific file or class** (e.g. "look at chat-agent.ts"):
+1. Call search_code with the filename/class name to find the exact path.
+2. Then call get_subgraph or get_file_dependencies on the resolved path for details.
+
+**For questions about features, requirements, or intended behaviour** (e.g. "how does X work?",
+"where should we implement Y?", "which spec covers Z?"):
+1. Start with search_specs to find relevant requirements and design notes.
+2. Use the linkedFiles from the results to identify the related source files.
+3. Follow up with get_subgraph or analyze_impact on those files if more detail is needed.
+
+**For questions about code structure, hubs, or refactoring**:
+Start with get_architecture_overview, get_call_graph, or get_critical_hubs.
+
+**For semantic code search** (e.g. "find the function that validates emails"):
+Use search_code.
+
+Always explain what the highlighted files/functions are. Keep replies focused and actionable.
+Use markdown for code and lists.`;
+}
+async function executeTool(toolMap, directory, name, args, callbacks) {
+    callbacks?.onToolStart?.(name);
+    const tool = toolMap.get(name);
+    if (!tool) {
+        return { content: JSON.stringify({ error: `Unknown tool: ${name}` }), filePaths: [] };
+    }
+    try {
+        const { result, filePaths } = await tool.execute(directory, args);
+        let content = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+        if (content.length > MAX_TOOL_RESULT_CHARS) {
+            content = content.slice(0, MAX_TOOL_RESULT_CHARS) + '\n... [truncated]';
+        }
+        callbacks?.onToolEnd?.(name);
+        return { content, filePaths };
+    }
+    catch (err) {
+        callbacks?.onToolEnd?.(name);
+        return {
+            content: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }),
+            filePaths: [],
+        };
+    }
+}
+// ============================================================================
+// OPENAI-COMPATIBLE LOOP
+// ============================================================================
+async function runOpenAILoop(cfg, directory, messages, callbacks, signal) {
+    const toolDefs = toChatToolDefinitions();
+    const toolMap = new Map(CHAT_TOOLS.map(t => [t.name, t]));
+    const allFilePaths = [];
+    const history = [
+        { role: 'system', content: buildSystemPrompt(directory) },
+        ...messages.map(m => ({ role: m.role, content: m.content })),
+    ];
+    const headers = { 'Content-Type': 'application/json' };
+    if (cfg.apiKey)
+        headers['Authorization'] = `Bearer ${cfg.apiKey}`;
+    for (let iter = 0; iter < MAX_ITERATIONS; iter++) {
+        if (signal?.aborted)
+            break;
+        const response = await fetchWithRetry(`${cfg.baseUrl}/chat/completions`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ model: cfg.model, messages: history, tools: toolDefs, tool_choice: 'auto' }),
+        }, signal);
+        if (!response.ok) {
+            const errText = await response.text().catch(() => '');
+            throw new Error(`Chat API error ${response.status}: ${errText.slice(0, API_ERROR_PREVIEW_LENGTH)}`);
+        }
+        const data = (await response.json());
+        const choice = data.choices[0];
+        if (!choice)
+            throw new Error('Empty response from chat API');
+        const msg = choice.message;
+        history.push({ role: 'assistant', content: msg.content ?? null, tool_calls: msg.tool_calls });
+        if (!msg.tool_calls || msg.tool_calls.length === 0) {
+            return { reply: msg.content ?? '(no response)', filePaths: [...new Set(allFilePaths)] };
+        }
+        for (const tc of msg.tool_calls) {
+            let args;
+            try {
+                args = JSON.parse(tc.function.arguments);
+            }
+            catch {
+                args = {};
+            }
+            const { content, filePaths } = await executeTool(toolMap, directory, tc.function.name, args, callbacks);
+            allFilePaths.push(...filePaths);
+            history.push({ role: 'tool', tool_call_id: tc.id, content });
+        }
+    }
+    const lastAssistant = [...history].reverse().find(m => m.role === 'assistant' && m.content);
+    return {
+        reply: lastAssistant?.content ?? 'Analysis complete. Check highlighted nodes.',
+        filePaths: [...new Set(allFilePaths)],
+    };
+}
+// ============================================================================
+// GEMINI LOOP
+// ============================================================================
+async function runGeminiLoop(cfg, directory, messages, callbacks, signal) {
+    const toolMap = new Map(CHAT_TOOLS.map(t => [t.name, t]));
+    const allFilePaths = [];
+    // Build function declarations for Gemini
+    const functionDeclarations = CHAT_TOOLS.map(t => ({
+        name: t.name,
+        description: t.description,
+        parameters: t.inputSchema,
+    }));
+    // Convert history to Gemini content format (no system role -- handled separately)
+    const contents = messages.map(m => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }],
+    }));
+    const url = `${cfg.baseUrl}/${cfg.model}:generateContent?key=${cfg.apiKey}`;
+    const headers = { 'Content-Type': 'application/json' };
+    for (let iter = 0; iter < MAX_ITERATIONS; iter++) {
+        if (signal?.aborted)
+            break;
+        const body = {
+            systemInstruction: { parts: [{ text: buildSystemPrompt(directory) }] },
+            contents,
+            tools: [{ function_declarations: functionDeclarations }],
+            tool_config: { function_calling_config: { mode: 'AUTO' } },
+        };
+        const response = await fetchWithRetry(url, { method: 'POST', headers, body: JSON.stringify(body) }, signal);
+        if (!response.ok) {
+            const errText = await response.text().catch(() => '');
+            throw new Error(`Gemini API error ${response.status}: ${errText.slice(0, API_ERROR_PREVIEW_LENGTH)}`);
+        }
+        const data = (await response.json());
+        const candidate = data.candidates?.[0];
+        if (!candidate)
+            throw new Error('Empty response from Gemini API');
+        const parts = candidate.content.parts;
+        // Collect text and function calls from this turn
+        const textParts = parts.filter((p) => 'text' in p);
+        const fnCalls = parts.filter((p) => 'functionCall' in p);
+        // Append model turn
+        contents.push({ role: 'model', parts });
+        if (fnCalls.length === 0) {
+            // Final answer -- join all text parts
+            const reply = textParts.map(p => p.text).join('').trim();
+            return { reply: reply || '(no response)', filePaths: [...new Set(allFilePaths)] };
+        }
+        // Execute tool calls and build a single user turn with all responses
+        const responseParts = [];
+        for (const fc of fnCalls) {
+            const { content, filePaths } = await executeTool(toolMap, directory, fc.functionCall.name, fc.functionCall.args, callbacks);
+            allFilePaths.push(...filePaths);
+            let parsed;
+            try {
+                parsed = JSON.parse(content);
+            }
+            catch {
+                parsed = { result: content };
+            }
+            responseParts.push({ functionResponse: { name: fc.functionCall.name, response: parsed } });
+        }
+        contents.push({ role: 'user', parts: responseParts });
+    }
+    // Max iterations -- extract last model text
+    const lastModel = [...contents].reverse().find(c => c.role === 'model');
+    const lastText = lastModel?.parts.filter((p) => 'text' in p).map(p => p.text).join('') ?? '';
+    return {
+        reply: lastText || 'Analysis complete. Check highlighted nodes.',
+        filePaths: [...new Set(allFilePaths)],
+    };
+}
+// ============================================================================
+// ANTHROPIC LOOP
+// ============================================================================
+async function runAnthropicLoop(cfg, directory, messages, callbacks, signal) {
+    const toolMap = new Map(CHAT_TOOLS.map(t => [t.name, t]));
+    const allFilePaths = [];
+    const tools = CHAT_TOOLS.map(t => ({
+        name: t.name,
+        description: t.description,
+        input_schema: t.inputSchema,
+    }));
+    const history = messages.map(m => ({
+        role: m.role,
+        content: m.content,
+    }));
+    const headers = {
+        'Content-Type': 'application/json',
+        'anthropic-version': '2023-06-01',
+        'x-api-key': cfg.apiKey,
+    };
+    for (let iter = 0; iter < MAX_ITERATIONS; iter++) {
+        if (signal?.aborted)
+            break;
+        const response = await fetchWithRetry(`${cfg.baseUrl}/messages`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+                model: cfg.model,
+                max_tokens: CHAT_AGENT_MAX_TOKENS,
+                system: buildSystemPrompt(directory),
+                tools,
+                messages: history,
+            }),
+        }, signal);
+        if (!response.ok) {
+            const errText = await response.text().catch(() => '');
+            throw new Error(`Anthropic API error ${response.status}: ${errText.slice(0, API_ERROR_PREVIEW_LENGTH)}`);
+        }
+        const data = (await response.json());
+        // Append assistant turn
+        history.push({ role: 'assistant', content: data.content });
+        if (data.stop_reason !== 'tool_use') {
+            const text = data.content
+                .filter((b) => b.type === 'text')
+                .map(b => b.text)
+                .join('');
+            return { reply: text || '(no response)', filePaths: [...new Set(allFilePaths)] };
+        }
+        // Execute all tool_use blocks and collect results in a single user turn
+        const toolUseBlocks = data.content.filter((b) => b.type === 'tool_use');
+        const resultBlocks = [];
+        for (const tu of toolUseBlocks) {
+            const { content, filePaths } = await executeTool(toolMap, directory, tu.name, tu.input, callbacks);
+            allFilePaths.push(...filePaths);
+            resultBlocks.push({ type: 'tool_result', tool_use_id: tu.id, content });
+        }
+        history.push({ role: 'user', content: resultBlocks });
+    }
+    // Max iterations -- extract last assistant text
+    const lastAssistant = [...history].reverse().find(m => m.role === 'assistant');
+    const lastText = Array.isArray(lastAssistant?.content)
+        ? lastAssistant.content
+            .filter((b) => b.type === 'text')
+            .map(b => b.text).join('')
+        : lastAssistant?.content ?? '';
+    return {
+        reply: lastText || 'Analysis complete. Check highlighted nodes.',
+        filePaths: [...new Set(allFilePaths)],
+    };
+}
+// ============================================================================
+// ENTRY POINT
+// ============================================================================
+export async function runChatAgent(options) {
+    const { directory, messages, modelOverride, signal, onToolStart, onToolEnd } = options;
+    const cfg = await resolveProviderConfig(directory);
+    if (modelOverride)
+        cfg.model = modelOverride;
+    const callbacks = { onToolStart, onToolEnd };
+    if (cfg.kind === 'gemini')
+        return runGeminiLoop(cfg, directory, messages, callbacks, signal);
+    if (cfg.kind === 'anthropic')
+        return runAnthropicLoop(cfg, directory, messages, callbacks, signal);
+    return runOpenAILoop(cfg, directory, messages, callbacks, signal);
+}
+//# sourceMappingURL=chat-agent.js.map

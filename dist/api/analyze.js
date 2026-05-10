@@ -1,0 +1,143 @@
+/**
+ * spec-gen analyze — programmatic API
+ *
+ * Runs static analysis on the codebase (no LLM required).
+ * No side effects (no process.exit, no console.log).
+ */
+import { join } from 'node:path';
+import { readFile, stat, mkdir, writeFile } from 'node:fs/promises';
+import { ANALYSIS_STALE_THRESHOLD_MS, DEFAULT_MAX_FILES, SPEC_GEN_ANALYSIS_REL_PATH, ARTIFACT_REPO_STRUCTURE, ARTIFACT_DEPENDENCY_GRAPH, ARTIFACT_LLM_CONTEXT, OPENSPEC_DIR } from '../constants.js';
+import { fileExists, readJsonFile } from '../utils/command-helpers.js';
+import { readSpecGenConfig } from '../core/services/config-manager.js';
+import { RepositoryMapper } from '../core/analyzer/repository-mapper.js';
+import { DependencyGraphBuilder, } from '../core/analyzer/dependency-graph.js';
+import { AnalysisArtifactGenerator, repoStructureToRepoMap } from '../core/analyzer/artifact-generator.js';
+import { SpecSnapshotGenerator } from '../core/analyzer/spec-snapshot-generator.js';
+function progress(onProgress, step, status, detail) {
+    onProgress?.({ phase: 'analyze', step, status, detail });
+}
+/**
+ * Load cached analysis artifacts from disk.
+ * All four artifact files are saved by AnalysisArtifactGenerator.generateAndSave().
+ */
+async function loadCachedArtifacts(outputPath, repoStructure) {
+    const llmContext = await readJsonFile(join(outputPath, ARTIFACT_LLM_CONTEXT), ARTIFACT_LLM_CONTEXT) ?? { phase1_survey: { purpose: '', files: [] }, phase2_deep: { purpose: '', files: [] }, phase3_validation: { purpose: '', files: [] } };
+    let summaryMarkdown = '';
+    let dependencyDiagram = '';
+    try {
+        summaryMarkdown = await readFile(join(outputPath, 'SUMMARY.md'), 'utf-8');
+    }
+    catch { /* optional */ }
+    try {
+        dependencyDiagram = await readFile(join(outputPath, 'dependencies.mermaid'), 'utf-8');
+    }
+    catch { /* optional */ }
+    return { repoStructure, summaryMarkdown, dependencyDiagram, llmContext };
+}
+/**
+ * Run static analysis on the codebase.
+ *
+ * Scans the repository, builds a dependency graph, and generates
+ * analysis artifacts. No LLM involvement.
+ *
+ * @throws Error if no spec-gen configuration found
+ */
+export async function specGenAnalyze(options = {}) {
+    const startTime = Date.now();
+    const rootPath = options.rootPath ?? process.cwd();
+    const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
+    const excludePatterns = options.excludePatterns ?? [];
+    const includePatterns = options.includePatterns ?? [];
+    const force = options.force ?? false;
+    const outputRelPath = options.outputPath ?? `${SPEC_GEN_ANALYSIS_REL_PATH}/`;
+    const outputPath = join(rootPath, outputRelPath);
+    const { onProgress } = options;
+    // Validate config exists
+    const specGenConfig = await readSpecGenConfig(rootPath);
+    if (!specGenConfig) {
+        throw new Error('No spec-gen configuration found. Run specGenInit() first.');
+    }
+    // Check for existing recent analysis
+    if (!force) {
+        const repoStructurePath = join(outputPath, ARTIFACT_REPO_STRUCTURE);
+        if (await fileExists(repoStructurePath)) {
+            const stats = await stat(repoStructurePath);
+            const age = Date.now() - stats.mtime.getTime();
+            if (age < ANALYSIS_STALE_THRESHOLD_MS) {
+                progress(onProgress, 'Recent analysis exists', 'skip', `${Math.floor(age / 60000)} minutes old`);
+                // Load and return existing analysis
+                const repoStructure = await readJsonFile(repoStructurePath, ARTIFACT_REPO_STRUCTURE);
+                if (!repoStructure) {
+                    throw new Error(`Failed to load ${ARTIFACT_REPO_STRUCTURE} — run spec-gen analyze --force to regenerate`);
+                }
+                const depGraph = await readJsonFile(join(outputPath, ARTIFACT_DEPENDENCY_GRAPH), ARTIFACT_DEPENDENCY_GRAPH) ?? undefined;
+                return {
+                    repoMap: repoStructureToRepoMap(repoStructure),
+                    depGraph: depGraph ?? {
+                        nodes: [],
+                        edges: [],
+                        clusters: [],
+                        cycles: [],
+                        structuralClusters: [],
+                        rankings: {
+                            byImportance: [],
+                            byConnectivity: [],
+                            clusterCenters: [],
+                            leafNodes: [],
+                            bridgeNodes: [],
+                            orphanNodes: [],
+                        },
+                        statistics: {
+                            nodeCount: 0,
+                            edgeCount: 0,
+                            importEdgeCount: 0,
+                            httpEdgeCount: 0,
+                            clusterCount: 0,
+                            cycleCount: 0,
+                            avgDegree: 0,
+                            density: 0,
+                            structuralClusterCount: 0,
+                        },
+                    },
+                    artifacts: await loadCachedArtifacts(outputPath, repoStructure),
+                    duration: Date.now() - startTime,
+                };
+            }
+        }
+    }
+    // Ensure output directory exists
+    await mkdir(outputPath, { recursive: true });
+    // Phase 1: Repository Mapping
+    progress(onProgress, 'Scanning directory structure', 'start');
+    const mapper = new RepositoryMapper(rootPath, {
+        maxFiles,
+        excludePatterns: excludePatterns.length > 0 ? excludePatterns : undefined,
+        includePatterns: includePatterns.length > 0 ? includePatterns : undefined,
+    });
+    const repoMap = await mapper.map();
+    progress(onProgress, 'Scanning directory structure', 'complete', `${repoMap.summary.analyzedFiles} files`);
+    // Phase 2: Dependency Graph
+    progress(onProgress, 'Building dependency graph', 'start');
+    const graphBuilder = new DependencyGraphBuilder({ rootDir: rootPath });
+    const depGraph = await graphBuilder.build(repoMap.allFiles);
+    progress(onProgress, 'Building dependency graph', 'complete', `${depGraph.statistics.nodeCount} nodes, ${depGraph.statistics.edgeCount} edges`);
+    // Phase 3: Generate Artifacts
+    progress(onProgress, 'Generating analysis artifacts', 'start');
+    const artifactGenerator = new AnalysisArtifactGenerator({
+        rootDir: rootPath,
+        outputDir: outputPath,
+        maxDeepAnalysisFiles: Math.min(20, Math.ceil(repoMap.highValueFiles.length * 0.3)),
+        maxValidationFiles: 5,
+    });
+    const artifacts = await artifactGenerator.generateAndSave(repoMap, depGraph);
+    // Save dependency graph
+    await writeFile(join(outputPath, ARTIFACT_DEPENDENCY_GRAPH), JSON.stringify(depGraph, null, 2));
+    progress(onProgress, 'Generating analysis artifacts', 'complete');
+    // Generate spec snapshot (non-fatal — snapshot is a derived artifact)
+    const openspecRelPath = specGenConfig.openspecPath ?? OPENSPEC_DIR;
+    const snapshotGenerator = new SpecSnapshotGenerator(rootPath, openspecRelPath);
+    await snapshotGenerator.generate().catch(() => { });
+    const duration = Date.now() - startTime;
+    return { repoMap, depGraph, artifacts, duration };
+}
+//# sourceMappingURL=analyze.js.map

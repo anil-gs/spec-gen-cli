@@ -1,0 +1,171 @@
+/**
+ * Stage 1: Project Survey
+ *
+ * Analyzes repository structure to categorize the project and identify key files.
+ */
+import logger from '../../../utils/logger.js';
+import { STAGE1_MAX_TOKENS } from '../../../constants.js';
+import { formatSignatureMaps, STAGE1_MAX_CHARS } from '../../analyzer/signature-extractor.js';
+import { PROMPTS } from '../prompts.js';
+/**
+ * Build a concise structured hints section from pre-extracted analysis data.
+ * Gives less capable models a head start on identifying schema/api files.
+ */
+function buildStructuredHints(repoStructure, llmContext) {
+    const parts = [];
+    // Build signature density index: filePath → { classes: n, functions: n }
+    const signatureIndex = new Map();
+    if (llmContext.signatures && llmContext.signatures.length > 0) {
+        for (const fileSig of llmContext.signatures) {
+            let classes = 0;
+            let functions = 0;
+            for (const entry of fileSig.entries) {
+                if (entry.kind === 'class')
+                    classes++;
+                else if (entry.kind === 'function' || entry.kind === 'method')
+                    functions++;
+            }
+            signatureIndex.set(fileSig.path, { classes, functions });
+        }
+    }
+    const schemas = repoStructure.schemas ?? [];
+    if (schemas.length > 0) {
+        const byFile = new Map();
+        for (const s of schemas) {
+            if (!byFile.has(s.file))
+                byFile.set(s.file, []);
+            byFile.get(s.file).push(s.name);
+        }
+        const lines = [...byFile.entries()].map(([f, names]) => {
+            const stats = signatureIndex.get(f);
+            const density = stats && (stats.classes + stats.functions > 0)
+                ? `  [${stats.classes} class(es), ${stats.functions} function(s)]`
+                : '';
+            return `  ${f}: ${names.join(', ')}${density}`;
+        });
+        parts.push(`Detected data classes / ORM schema definitions:\n${lines.join('\n')}`);
+    }
+    const routes = repoStructure.routeInventory?.routes ?? [];
+    if (routes.length > 0) {
+        const byFile = new Map();
+        for (const r of routes)
+            byFile.set(r.file, (byFile.get(r.file) ?? 0) + 1);
+        const lines = [...byFile.entries()].map(([f, n]) => `  ${f}: ${n} route(s)`);
+        parts.push(`Detected HTTP route definitions:\n${lines.join('\n')}`);
+    }
+    const components = repoStructure.uiComponents ?? [];
+    if (components.length > 0) {
+        const byFramework = {};
+        for (const c of components)
+            byFramework[c.framework] = (byFramework[c.framework] ?? 0) + 1;
+        const summary = Object.entries(byFramework).map(([fw, n]) => `${n} ${fw}`).join(', ');
+        parts.push(`Detected UI components: ${summary}`);
+    }
+    const envVars = repoStructure.envVars ?? [];
+    if (envVars.length > 0) {
+        const required = envVars.filter(v => v.required).map(v => v.name);
+        const all = envVars.map(v => v.name).join(', ');
+        const requiredNote = required.length > 0 ? ` (required without default: ${required.join(', ')})` : '';
+        parts.push(`Detected env vars: ${all}${requiredNote}`);
+    }
+    return parts.length > 0 ? `\nPre-extracted structural intelligence:\n${parts.join('\n\n')}\n` : '';
+}
+export async function runStage1(llm, options, saveResult, repoStructure, llmContext) {
+    if (llmContext.signatures && llmContext.signatures.length > 0) {
+        const chunks = formatSignatureMaps(llmContext.signatures, STAGE1_MAX_CHARS);
+        if (chunks.length === 1) {
+            return runStage1WithSection(llm, options, saveResult, repoStructure, chunks[0], true, llmContext);
+        }
+        logger.analysis(`Stage 1: ${chunks.length} signature chunks across ${llmContext.signatures.length} files`);
+        const results = await Promise.all(chunks.map((c) => runStage1WithSection(llm, options, saveResult, repoStructure, c, true, llmContext)));
+        return mergeStage1Results(results);
+    }
+    // Legacy fallback — only the 20 files in phase2_deep are visible
+    const section = llmContext.phase2_deep.files.map(f => `- ${f.path}`).join('\n');
+    return runStage1WithSection(llm, options, saveResult, repoStructure, section, false, llmContext);
+}
+/**
+ * Single Stage 1 LLM call for one chunk of files/signatures.
+ */
+export async function runStage1WithSection(llm, options, saveResult, repoStructure, fileListingSection, isSignatures, llmContext) {
+    const startTime = Date.now();
+    const sectionLabel = isSignatures
+        ? 'Function/class signatures extracted from all project files (use exact file paths shown in === headers for schemaFiles/serviceFiles/apiFiles):'
+        : 'Available file paths for analysis (use ONLY these exact strings for schemaFiles/serviceFiles/apiFiles):';
+    const userPrompt = `Analyze this project structure:
+
+Project Name: ${repoStructure.projectName}
+Project Type: ${repoStructure.projectType}
+Frameworks: ${repoStructure.frameworks.join(', ')}
+Architecture Pattern: ${repoStructure.architecture.pattern}
+
+ Layers:
+ ${repoStructure.architecture.layers.map(l => `- ${l.name}: ${l.purpose} (${l.files.length} files)`).join('\n')}
+
+ Detected Domains:
+ ${repoStructure.domains.map(d => `- ${d.name}: ${d.files.length} files, entities: ${d.entities.join(', ')}`).join('\n')}
+
+ Statistics:
+ - Total files: ${repoStructure.statistics.totalFiles}
+ - Analyzed files: ${repoStructure.statistics.analyzedFiles}
+ - Node count: ${repoStructure.statistics.nodeCount}
+ - Edge count: ${repoStructure.statistics.edgeCount}
+ - Clusters: ${repoStructure.statistics.clusterCount}
+
+${buildStructuredHints(repoStructure, llmContext)}
+${sectionLabel}
+${fileListingSection}`;
+    try {
+        const result = await llm.completeJSON({
+            systemPrompt: PROMPTS.stage1_survey,
+            userPrompt,
+            temperature: 0.3,
+            maxTokens: STAGE1_MAX_TOKENS,
+        });
+        const stageResult = {
+            stage: 'survey',
+            success: true,
+            data: result,
+            tokens: llm.getTokenUsage().totalTokens,
+            duration: Date.now() - startTime,
+        };
+        if (options.saveIntermediate) {
+            await saveResult('stage1-survey', stageResult);
+        }
+        return stageResult;
+    }
+    catch (error) {
+        return {
+            stage: 'survey',
+            success: false,
+            error: error.message,
+            tokens: 0,
+            duration: Date.now() - startTime,
+        };
+    }
+}
+/**
+ * Merge multiple Stage 1 results (from chunked runs) into one.
+ * Uses the highest-confidence result for metadata; concatenates + deduplicates file lists.
+ */
+export function mergeStage1Results(results) {
+    const successful = results.filter(r => r.success && r.data);
+    if (successful.length === 0) {
+        return results[0] ?? { stage: 'survey', success: false, error: 'No survey results available', tokens: 0, duration: 0 };
+    }
+    const best = successful.reduce((a, b) => (a.data.confidence >= b.data.confidence ? a : b));
+    return {
+        ...best,
+        data: {
+            ...best.data,
+            frameworks: [...new Set(successful.flatMap(r => r.data.frameworks ?? []))],
+            suggestedDomains: [...new Set(successful.flatMap(r => r.data.suggestedDomains ?? []))],
+            schemaFiles: [...new Set(successful.flatMap(r => r.data.schemaFiles ?? []))],
+            serviceFiles: [...new Set(successful.flatMap(r => r.data.serviceFiles ?? []))],
+            apiFiles: [...new Set(successful.flatMap(r => r.data.apiFiles ?? []))],
+        },
+        tokens: results.reduce((s, r) => s + r.tokens, 0),
+        duration: results.reduce((s, r) => s + r.duration, 0),
+    };
+}
+//# sourceMappingURL=stage1-survey.js.map

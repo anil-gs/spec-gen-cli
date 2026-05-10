@@ -1,0 +1,47 @@
+/**
+ * Stage 6: ADR Enrichment
+ *
+ * Expands architectural decisions into full ADRs.
+ */
+import { STAGE6_MAX_TOKENS } from '../../../constants.js';
+import { PROMPTS } from '../prompts.js';
+import { STAGE6_ADR_SCHEMA } from '../schemas.js';
+export async function runStage6(pipeline, architecture) {
+    const startTime = Date.now();
+    const userPrompt = `Expand these ${architecture.keyDecisions.length} architectural decisions into full ADRs:
+
+${architecture.keyDecisions.map((d, i) => `${i + 1}. ${d}`).join('\n')}`;
+    try {
+        const result = await pipeline.llm.completeJSON({
+            systemPrompt: PROMPTS.stage6_adr(architecture),
+            userPrompt,
+            temperature: 0.3,
+            maxTokens: STAGE6_MAX_TOKENS,
+        }, STAGE6_ADR_SCHEMA);
+        // Normalize: completeJSON may return a single object if the LLM ignores the
+        // array instruction (observed with GPT-5.2-chat — see issue #26). Wrap it
+        // so downstream consumers always receive an array.
+        const adrs = Array.isArray(result) ? result : [result];
+        const stageResult = {
+            stage: 'adr',
+            success: true,
+            data: adrs,
+            tokens: pipeline.llm.getTokenUsage().totalTokens,
+            duration: Date.now() - startTime,
+        };
+        if (pipeline.options.saveIntermediate) {
+            await pipeline.saveResult('stage6-adr-enrichment', stageResult);
+        }
+        return stageResult;
+    }
+    catch (error) {
+        return {
+            stage: 'adr',
+            success: false,
+            error: error.message,
+            tokens: 0,
+            duration: Date.now() - startTime,
+        };
+    }
+}
+//# sourceMappingURL=stage6-adr.js.map

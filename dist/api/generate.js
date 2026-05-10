@@ -1,0 +1,259 @@
+/**
+ * spec-gen generate — programmatic API
+ *
+ * Generates OpenSpec specification files from analysis results using LLM.
+ * No side effects (no process.exit, no console.log).
+ */
+import { join } from 'node:path';
+import { readJsonFile } from '../utils/command-helpers.js';
+import { readSpecGenConfig, readOpenSpecConfig, } from '../core/services/config-manager.js';
+import { createLLMService } from '../core/services/llm-service.js';
+import { SpecGenerationPipeline } from '../core/generator/spec-pipeline.js';
+import { OpenSpecFormatGenerator } from '../core/generator/openspec-format-generator.js';
+import { OpenSpecWriter } from '../core/generator/openspec-writer.js';
+import { ADRGenerator } from '../core/generator/adr-generator.js';
+import { MappingGenerator } from '../core/generator/mapping-generator.js';
+import { RagManifestGenerator } from '../core/generator/rag-manifest-generator.js';
+import { SpecSnapshotGenerator } from '../core/analyzer/spec-snapshot-generator.js';
+import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, DEFAULT_OPENAI_COMPAT_MODEL, DEFAULT_COPILOT_MODEL, DEFAULT_GEMINI_MODEL, SPEC_GEN_DIR, SPEC_GEN_ANALYSIS_SUBDIR, SPEC_GEN_LOGS_SUBDIR, SPEC_GEN_ANALYSIS_REL_PATH, SPEC_GEN_GENERATION_SUBDIR, OPENSPEC_DIR, ARTIFACT_REPO_STRUCTURE, ARTIFACT_LLM_CONTEXT, ARTIFACT_DEPENDENCY_GRAPH, ARTIFACT_REFACTOR_PRIORITIES, ARTIFACT_RAG_MANIFEST, } from '../constants.js';
+function progress(onProgress, step, status, detail) {
+    onProgress?.({ phase: 'generate', step, status, detail });
+}
+async function loadAnalysisData(analysisPath) {
+    const repoStructure = await readJsonFile(join(analysisPath, ARTIFACT_REPO_STRUCTURE), ARTIFACT_REPO_STRUCTURE);
+    if (!repoStructure)
+        return null;
+    const llmContext = await readJsonFile(join(analysisPath, ARTIFACT_LLM_CONTEXT), ARTIFACT_LLM_CONTEXT) ?? {
+        phase1_survey: { purpose: 'Initial survey', files: [], estimatedTokens: 0 },
+        phase2_deep: { purpose: 'Deep analysis', files: [], totalTokens: 0 },
+        phase3_validation: { purpose: 'Validation', files: [], totalTokens: 0 },
+    };
+    const depGraph = await readJsonFile(join(analysisPath, ARTIFACT_DEPENDENCY_GRAPH), ARTIFACT_DEPENDENCY_GRAPH) ?? undefined;
+    const refactorReport = await readJsonFile(join(analysisPath, ARTIFACT_REFACTOR_PRIORITIES), ARTIFACT_REFACTOR_PRIORITIES) ?? undefined;
+    return { repoStructure, llmContext, depGraph, refactorReport };
+}
+/**
+ * Generate OpenSpec specification files from analysis results using LLM.
+ *
+ * @throws Error if no spec-gen configuration found
+ * @throws Error if no analysis found
+ * @throws Error if no LLM API key found
+ * @throws Error if LLM API connectivity fails
+ * @throws Error if pipeline fails
+ */
+export async function specGenGenerate(options = {}) {
+    const startTime = Date.now();
+    const rootPath = options.rootPath ?? process.cwd();
+    const analysisRelPath = options.analysisPath ?? `${SPEC_GEN_ANALYSIS_REL_PATH}/`;
+    const analysisPath = join(rootPath, analysisRelPath);
+    const { onProgress } = options;
+    // Load config
+    progress(onProgress, 'Loading configuration', 'start');
+    const specGenConfig = await readSpecGenConfig(rootPath);
+    if (!specGenConfig) {
+        throw new Error('No spec-gen configuration found. Run specGenInit() first.');
+    }
+    const openspecRelPath = specGenConfig.openspecPath ?? OPENSPEC_DIR;
+    const fullOpenspecPath = join(rootPath, openspecRelPath);
+    await readOpenSpecConfig(fullOpenspecPath); // Ensure it's readable
+    progress(onProgress, 'Loading configuration', 'complete');
+    // Load analysis
+    progress(onProgress, 'Loading analysis', 'start');
+    const analysisData = await loadAnalysisData(analysisPath);
+    if (!analysisData) {
+        throw new Error('No analysis found. Run specGenAnalyze() first.');
+    }
+    const { repoStructure, llmContext, depGraph, refactorReport } = analysisData;
+    progress(onProgress, 'Loading analysis', 'complete', `${repoStructure.statistics.analyzedFiles} files`);
+    // Resolve provider
+    const anthropicKey = process.env.ANTHROPIC_API_KEY;
+    const openaiKey = process.env.OPENAI_API_KEY;
+    const openaiCompatKey = process.env.OPENAI_COMPAT_API_KEY;
+    const geminiKey = process.env.GEMINI_API_KEY;
+    const configuredProvider = options.provider ?? specGenConfig.generation.provider;
+    const noKeyProviders = ['claude-code', 'mistral-vibe', 'copilot', 'gemini-cli', 'cursor-agent'];
+    if (!noKeyProviders.includes(configuredProvider ?? '') && !anthropicKey && !openaiKey && !openaiCompatKey && !geminiKey) {
+        throw new Error('No LLM API key found. Set ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, OPENAI_COMPAT_API_KEY, or use provider "copilot".');
+    }
+    const envDetectedProvider = anthropicKey ? 'anthropic'
+        : geminiKey ? 'gemini'
+            : openaiCompatKey ? 'openai-compat'
+                : 'openai';
+    const effectiveProvider = configuredProvider ?? envDetectedProvider;
+    const defaultModels = {
+        anthropic: DEFAULT_ANTHROPIC_MODEL,
+        gemini: DEFAULT_GEMINI_MODEL,
+        'openai-compat': DEFAULT_OPENAI_COMPAT_MODEL,
+        copilot: DEFAULT_COPILOT_MODEL,
+        openai: DEFAULT_OPENAI_MODEL,
+        'claude-code': 'claude-code',
+        'mistral-vibe': 'mistral-vibe',
+        'gemini-cli': 'gemini-cli',
+        'cursor-agent': 'cursor-agent',
+    };
+    const effectiveModel = options.model || specGenConfig.generation.model || defaultModels[effectiveProvider];
+    const rootConfig = specGenConfig;
+    const effectiveBaseUrl = options.openaiCompatBaseUrl
+        ?? process.env.OPENAI_COMPAT_BASE_URL
+        ?? specGenConfig.generation.openaiCompatBaseUrl
+        ?? rootConfig['openaiCompatBaseUrl'];
+    // Apply SSL verification setting
+    const sslVerify = options.sslVerify ?? specGenConfig.llm?.sslVerify ?? true;
+    if (!sslVerify || specGenConfig.generation.skipSslVerify || specGenConfig.embedding?.skipSslVerify) {
+        process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+    }
+    // Create LLM service
+    progress(onProgress, 'Creating LLM service', 'start');
+    let llm;
+    try {
+        llm = createLLMService({
+            provider: effectiveProvider,
+            model: effectiveModel,
+            openaiCompatBaseUrl: effectiveBaseUrl,
+            apiBase: options.apiBase ?? specGenConfig.llm?.apiBase,
+            sslVerify,
+            timeout: options.timeout ?? specGenConfig.generation?.timeout,
+            disableResponseFormat: specGenConfig.generation?.disableResponseFormat,
+            enableLogging: true,
+            logDir: join(rootPath, SPEC_GEN_DIR, SPEC_GEN_LOGS_SUBDIR),
+        });
+    }
+    catch (error) {
+        throw new Error(`Failed to create LLM service: ${error.message}`);
+    }
+    progress(onProgress, 'Creating LLM service', 'complete', `${effectiveProvider}/${effectiveModel}`);
+    // Dry run — return empty result
+    if (options.dryRun) {
+        progress(onProgress, 'Dry run complete', 'complete');
+        return {
+            report: {
+                timestamp: new Date().toISOString(),
+                openspecVersion: specGenConfig.version ?? '1.0.0',
+                specGenVersion: '1.0.0',
+                filesWritten: [],
+                filesSkipped: [],
+                filesBackedUp: [],
+                filesMerged: [],
+                domainsRemoved: [],
+                configUpdated: false,
+                validationErrors: [],
+                warnings: [],
+                nextSteps: ['Run without --dry-run to generate specs'],
+            },
+            pipelineResult: {},
+            duration: Date.now() - startTime,
+        };
+    }
+    // Run pipeline
+    progress(onProgress, 'Running LLM generation pipeline', 'start');
+    const adr = options.adr ?? false;
+    const adrOnly = options.adrOnly ?? false;
+    const pipeline = new SpecGenerationPipeline(llm, {
+        outputDir: join(rootPath, SPEC_GEN_DIR, SPEC_GEN_GENERATION_SUBDIR),
+        saveIntermediate: true,
+        generateADRs: adr || adrOnly,
+        force: options.force,
+        chunkMaxChars: specGenConfig.generation?.chunkMaxChars,
+    });
+    let pipelineResult;
+    try {
+        pipelineResult = await pipeline.run(repoStructure, llmContext, depGraph, refactorReport);
+    }
+    catch (error) {
+        await llm.saveLogs().catch(() => { });
+        throw new Error(`Pipeline failed: ${error.message}`);
+    }
+    progress(onProgress, 'Running LLM generation pipeline', 'complete');
+    // Generate mapping artifact early so formatGenerator can annotate file:line per requirement
+    let mappingArtifact;
+    if ((options.mapping ?? true) && depGraph) {
+        try {
+            let semanticSearch;
+            const analysisDir = join(rootPath, SPEC_GEN_DIR, SPEC_GEN_ANALYSIS_SUBDIR);
+            const { VectorIndex } = await import('../core/analyzer/vector-index.js');
+            if (VectorIndex.exists(analysisDir)) {
+                const { EmbeddingService } = await import('../core/analyzer/embedding-service.js');
+                let embedSvc;
+                try {
+                    embedSvc = EmbeddingService.fromEnv();
+                }
+                catch { /* no env config */ }
+                if (!embedSvc) {
+                    const svc = EmbeddingService.fromConfig(specGenConfig);
+                    if (svc)
+                        embedSvc = svc;
+                }
+                if (embedSvc) {
+                    const svc = embedSvc;
+                    semanticSearch = (query, limit) => VectorIndex.search(analysisDir, query, svc, { limit });
+                }
+            }
+            const mapper = new MappingGenerator(rootPath, openspecRelPath, semanticSearch);
+            mappingArtifact = await mapper.generate(pipelineResult, depGraph);
+            progress(onProgress, 'Generating mapping artifact', 'complete');
+        }
+        catch {
+            // Non-fatal
+        }
+    }
+    // Format specs
+    progress(onProgress, 'Formatting specifications', 'start');
+    const formatGenerator = new OpenSpecFormatGenerator({
+        version: specGenConfig.version,
+        includeConfidence: true,
+        includeTechnicalNotes: true,
+        depGraph,
+    });
+    let generatedSpecs = adrOnly ? [] : formatGenerator.generateSpecs(pipelineResult, mappingArtifact);
+    // Filter by domains
+    if (!adrOnly && options.domains && options.domains.length > 0) {
+        const domainSet = new Set(options.domains.map(d => d.toLowerCase()));
+        generatedSpecs = generatedSpecs.filter(spec => spec.type === 'overview' || spec.type === 'architecture' || domainSet.has(spec.domain.toLowerCase()));
+    }
+    // Generate ADRs
+    if (adr || adrOnly) {
+        const adrGenerator = new ADRGenerator({
+            version: specGenConfig.version,
+            includeMermaid: true,
+        });
+        const adrSpecs = adrGenerator.generateADRs(pipelineResult);
+        generatedSpecs.push(...adrSpecs);
+    }
+    progress(onProgress, 'Formatting specifications', 'complete', `${generatedSpecs.length} files`);
+    // Write specs
+    progress(onProgress, 'Writing OpenSpec files', 'start');
+    const writeMode = options.writeMode ?? 'replace';
+    const writer = new OpenSpecWriter({
+        rootPath,
+        writeMode,
+        version: specGenConfig.version,
+        createBackups: true,
+        updateConfig: true,
+        validateBeforeWrite: true,
+        cleanBeforeWrite: options.force === true,
+    });
+    const report = await writer.writeSpecs(generatedSpecs, pipelineResult.survey);
+    progress(onProgress, 'Writing OpenSpec files', 'complete', `${report.filesWritten.length} written`);
+    // Generate RAG manifest
+    try {
+        const manifestGen = new RagManifestGenerator();
+        const manifest = manifestGen.generate(generatedSpecs, depGraph);
+        const { writeFile } = await import('node:fs/promises');
+        await writeFile(join(fullOpenspecPath, ARTIFACT_RAG_MANIFEST), JSON.stringify(manifest, null, 2), 'utf-8');
+        progress(onProgress, 'Generating RAG manifest', 'complete', `${manifest.domains.length} domains`);
+    }
+    catch {
+        // Non-fatal
+    }
+    // Update spec snapshot with richer post-generate coverage (non-fatal)
+    const snapshotGenerator = new SpecSnapshotGenerator(rootPath, openspecRelPath);
+    await snapshotGenerator.generate().catch(() => { });
+    // Save LLM logs
+    await llm.saveLogs().catch(() => { });
+    return {
+        report,
+        pipelineResult,
+        duration: Date.now() - startTime,
+    };
+}
+//# sourceMappingURL=generate.js.map
